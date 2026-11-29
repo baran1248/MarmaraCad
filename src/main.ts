@@ -85,6 +85,9 @@ import { buildDrawingSvg, downloadDrawingPdf } from "./drawing/technicalDrawing"
 import { Assistant, type AiCommand, type AiContext } from "./ui/Assistant";
 import { summarizeTopology } from "./ai/topology";
 import { resolveEdgeSelection } from "./ai/edgeSelection";
+import { RecentActions, type AiObservation } from "./ai/agent";
+import { buildRichContext, featureSketchId, meshSummary, summarizeStudy } from "./ai/context";
+import { applySketchEdits } from "./ai/sketchEdit";
 import { alertDialog, confirmDialog, openModal, promptNumber, toast } from "./ui/Modal";
 import { hydrateIcons, icon } from "./ui/icons";
 import { materialOptions, type SketchInfo } from "./ui/FeatureTree";
@@ -219,6 +222,15 @@ export class App {
   private rebuildToken = 0;
   private autosaveTimer = 0;
   private bootMs = 0;
+  /** Last 15 agent/user actions, fed back to the model. */
+  private recentActions = new RecentActions();
+  /** Snapshot for the single undo entry of a multi-step agent turn. */
+  private aiTxBefore: ProjectDocument | null = null;
+  private aiTxApplied = 0;
+  /** Geometry fingerprint used to flag FEA results stale inside a turn. */
+  private aiStepSignature = "";
+  /** Last interference pairs, reported in the agent observation. */
+  private lastInterference: { a: string; b: string; volume: number; points: number }[] = [];
 
   constructor(root: HTMLElement, graphics: RendererChoice) {
     this.doc = createDocument();
@@ -294,6 +306,9 @@ export class App {
       onCommands: (commands, message) => void this.applyAiCommands(commands, message),
       onStatus: (text) => this.shell.setStatus(text),
       context: () => this.aiContext(),
+      apply: (commands) => this.applyAiCommands(commands, "", { agent: true }),
+      beginTransaction: () => this.beginAiTransaction(),
+      endTransaction: () => this.endAiTransaction(),
     });
 
     this.bindShell();
@@ -908,7 +923,8 @@ export class App {
     return undefined;
   }
 
-  /** Multimodal request context: live viewport frame + compact B-Rep summary. */
+  /** Multimodal request context: live viewport frame, B-Rep summary and the
+   *  rich build/assembly/FEA state the autonomous agent plans against. */
   private aiContext(): AiContext {
     const part = this.activePart();
     const mesh = part ? this.meshForPart(part.id) : undefined;
@@ -918,10 +934,22 @@ export class App {
           edges: this.selEdges.map((pick) => pick.edgeIndex),
         })
       : undefined;
+    const study = this.activeStudy();
+    const details = buildRichContext(this.doc, part, study, {
+      profile: (sketch) => profileSummary(sketch),
+      recentActions: this.recentActions.toArray(),
+    });
     const capture = this.viewport.captureJpeg();
     return {
       topology,
       image: capture ? { mimeType: "image/jpeg", base64: capture.base64 } : undefined,
+      details: {
+        ...details,
+        body: meshSummary(mesh),
+        mode: this.doc.mode,
+        selection: { faces: this.selFaces.map((pick) => pick.faceIndex), edges: this.selEdges.map((pick) => pick.edgeIndex) },
+        activeResult: this.activeResult,
+      },
     };
   }
 
@@ -2567,6 +2595,23 @@ export class App {
       toast("Interference detection needs at least two components.", "warn");
       return;
     }
+    const results = this.interferenceResults();
+    const body = results.length
+      ? `<div class="study-stats">
+          ${results.map((r) => `<span>${escapeHtml(r.a)} ↔ ${escapeHtml(r.b)}</span><span style="color:#b03a2e;font-weight:600">interference · ≈ ${fmt(r.volume, 1)} mm³</span>`).join("")}
+        </div><div class="hint" style="margin-top:8px">Sampled at ~${fmt(1, 1)} mm grid resolution. Move one component (Assembly → Transform) to clear the overlap.</div>`
+      : `<p style="color:#2e7d5b"><b>No interference detected.</b></p><p>All pairwise component volumes are disjoint at the sampling resolution.</p>`;
+    void openModal({
+      title: "Interference Detection",
+      icon: "boxes",
+      body,
+      width: 520,
+      actions: [{ label: "Close", value: "close", kind: "primary" }],
+    });
+  }
+
+  /** Sampled pairwise overlap volumes, shared by the dialog and the agent. */
+  private interferenceResults(): { a: string; b: string; volume: number; points: number }[] {
     const entries = this.doc.components
       .map((c) => {
         const part = this.doc.parts.find((p) => p.id === c.partId);
@@ -2609,18 +2654,7 @@ export class App {
         if (inside > 0) results.push({ a: A.component.name, b: B.component.name, volume: inside * step ** 3, points: inside });
       }
     }
-    const body = results.length
-      ? `<div class="study-stats">
-          ${results.map((r) => `<span>${escapeHtml(r.a)} ↔ ${escapeHtml(r.b)}</span><span style="color:#b03a2e;font-weight:600">interference · ≈ ${fmt(r.volume, 1)} mm³</span>`).join("")}
-        </div><div class="hint" style="margin-top:8px">Sampled at ~${fmt(1, 1)} mm grid resolution. Move one component (Assembly → Transform) to clear the overlap.</div>`
-      : `<p style="color:#2e7d5b"><b>No interference detected.</b></p><p>All pairwise component volumes are disjoint at the sampling resolution.</p>`;
-    void openModal({
-      title: "Interference Detection",
-      icon: "boxes",
-      body,
-      width: 520,
-      actions: [{ label: "Close", value: "close", kind: "primary" }],
-    });
+    return results;
   }
 
   // --------------------------------------------------------------- toolbox
@@ -2785,26 +2819,121 @@ export class App {
 
   // ------------------------------------------------------------- AI bridge
 
-  private async applyAiCommands(commands: AiCommand[], message: string): Promise<void> {
+  private async applyAiCommands(commands: AiCommand[], message: string, options: { agent?: boolean } = {}): Promise<AiObservation> {
     if (this.command) this.cancelCommand();
-    const before = this.capture();
+    // Manual batches commit immediately; agent steps share one transaction.
+    const before = options.agent ? null : this.capture();
     let applied = 0;
+    const failures: { action: string; error: string }[] = [];
+    const appliedCommands: AiCommand[] = [];
     for (const command of commands) {
       try {
         const ok = await this.applyAiCommand(command);
-        if (ok) applied++;
+        if (ok) {
+          applied++;
+          appliedCommands.push(command);
+        } else {
+          failures.push({ action: command.action, error: "not applied (unsupported action or missing geometry)" });
+        }
       } catch (error) {
+        failures.push({ action: command.action, error: messageOf(error) });
         toast(`AI command "${command.action}" failed: ${messageOf(error)}`, "warn", 6000);
       }
     }
     if (applied > 0) {
-      this.commit(before);
+      if (before) this.commit(before);
+      else this.aiTxApplied += applied;
+      this.recentActions.pushCommands(appliedCommands);
       this.refreshTree();
       this.updateMassCard();
       await this.rebuild();
       this.touchDocument();
+      // Inside an agent turn nothing is committed per step, so flag solved
+      // results as stale ourselves: the model must re-solve after an edit.
+      if (options.agent && before === null) {
+        const signature = this.geometrySignature();
+        if (signature !== this.aiStepSignature) {
+          this.aiStepSignature = signature;
+          for (const study of this.doc.analyses) if (study.status === "solved") study.stale = true;
+        }
+      }
     }
-    toast(`AI: ${applied}/${commands.length} command(s) applied. ${message}`, applied ? "success" : "info", 6500);
+    if (!options.agent) {
+      toast(`AI: ${applied}/${commands.length} command(s) applied. ${message}`, applied ? "success" : "info", 6500);
+    }
+    return this.aiObservation(applied, failures);
+  }
+
+  /** Compact post-step state for the agent observation + a human summary. */
+  private aiObservation(applied: number, failures: { action: string; error: string }[]): AiObservation {
+    const part = this.activePart();
+    const mesh = part ? this.meshForPart(part.id) : undefined;
+    const study = this.activeStudy();
+    const summary = study?.resultSummary;
+    const material = part ? partMaterial(part) : undefined;
+    const mass = mesh && material ? mesh.volume * material.density * 1e-9 : 0;
+    let summaryText = mesh ? `${fmt(mesh.volume, 0)} mm³ · ${mesh.faces.length} faces` : "no body";
+    if (mesh && material) summaryText += ` · ${fmt(mass * 1000, 1)} g`;
+    if (study && study.status === "solved" && !study.stale && summary) {
+      const type = study.analysisType ?? "static";
+      if (type === "modal") summaryText += ` · f₁ ${fmt(summary.f1 ?? 0, 2)} Hz`;
+      else if (type === "thermal") summaryText += " · thermal solved";
+      else if (type === "buckling") summaryText += ` · multiplier ${fmt(summary.buckling ?? 0, 2)}`;
+      else summaryText += ` · ${fmt(summary.maxStress ?? 0, 1)} MPa · SF ${fmt(summary.safetyFactor ?? 0, 2)}`;
+    }
+    return {
+      applied,
+      failed: failures.length,
+      errors: failures,
+      summary: summaryText,
+      state: {
+        volume: mesh ? Math.round(mesh.volume * 1000) / 1000 : undefined,
+        bbox: mesh?.bbox,
+        faces: mesh?.faces.length,
+        edges: mesh?.edges.length,
+        massGrams: mass ? Math.round(mass * 1e6) / 1000 : undefined,
+        material: material?.name,
+        features: part?.features.filter((f) => f.type !== "imported").map((f) => `${f.name}${f.suppressed ? " (suppressed)" : ""}`),
+        sketches: part?.sketches.map((s) => s.name),
+        fea: study ? summarizeStudy(study, part) : null,
+        interference: this.lastInterference.length ? this.lastInterference : undefined,
+        errors: failures,
+      },
+    };
+  }
+
+  /** Cheap geometry/material fingerprint for stale-result detection. */
+  private geometrySignature(): string {
+    return JSON.stringify(
+      this.doc.parts.map((part) => ({
+        id: part.id,
+        material: part.materialId,
+        override: part.materialOverride,
+        sketches: part.sketches.map((sketch) => ({ p: sketch.points, e: sketch.entities, c: sketch.constraints })),
+        features: part.features.map((feature) => ({ t: feature.type, p: feature.params, s: feature.suppressed })),
+        rollback: part.rollbackIndex,
+      })),
+    );
+  }
+
+  /** Start the one-undo transaction that wraps an entire multi-step agent turn. */
+  private beginAiTransaction(): void {
+    if (!this.aiTxBefore) {
+      this.aiTxBefore = this.capture();
+      this.aiTxApplied = 0;
+      this.aiStepSignature = this.geometrySignature();
+    }
+  }
+
+  private async endAiTransaction(): Promise<void> {
+    const before = this.aiTxBefore;
+    this.aiTxBefore = null;
+    if (before && this.aiTxApplied > 0) {
+      this.commit(before);
+      this.refreshTree();
+      this.updateMassCard();
+    }
+    this.aiTxApplied = 0;
   }
 
   private async applyAiCommand(command: AiCommand): Promise<boolean> {
@@ -2816,6 +2945,578 @@ export class App {
     const text = (key: string, fallback = "") => String(params[key] ?? fallback);
     const active = this.activePart();
     switch (command.action) {
+      // ------------------------------------------------ sketch & feature edit
+      case "create-sketch": {
+        if (!active) return false;
+        const spec = text("plane", "top");
+        let plane: SketchPlane | null = null;
+        const ref = (active.referencePlanes ?? []).find((r) => r.name === spec || r.id === spec);
+        if (ref) plane = this.referencePlaneSketchPlane(ref);
+        else if (params.faceIndex !== undefined) {
+          if (!this.meshForPart(active.id) && active.features.length) await this.rebuild();
+          const mesh = this.meshForPart(active.id);
+          const face = mesh?.faces.find((f) => f.index === num("faceIndex", -1));
+          if (!face) return false;
+          plane = planeFromFace(face.point, face.normal, `Face ${face.index + 1}`, face.index);
+        } else if (spec === "front" || spec === "top" || spec === "right") {
+          plane = basePlane(spec);
+        }
+        if (!plane) return false;
+        const sketch: Sketch = {
+          id: uid("sk"),
+          name: text("name") || nextSketchName(active.sketches),
+          plane,
+          points: [],
+          entities: [],
+          constraints: [],
+          visible: false,
+        };
+        const created = applySketchEdits(sketch, {
+          addEntities: params.entities,
+          addConstraints: params.constraints,
+        });
+        if (created.errors.length) toast(`AI create-sketch: ${created.errors.join("; ")}`, "warn", 6000);
+        active.sketches.push(sketch);
+        this.selection = { kind: "sketch", id: sketch.id };
+        this.shell.setStatus(`${sketch.name} created on ${plane.name} · ${sketch.entities.length} entities`);
+        return true;
+      }
+      case "edit-sketch": {
+        if (!active) return false;
+        const sketch = this.resolveAiSketch(active, params);
+        if (!sketch) return false;
+        const edit = applySketchEdits(sketch, params);
+        if (edit.errors.length) toast(`AI edit-sketch: ${edit.errors.join("; ")}`, "warn", 7000);
+        if (!edit.changed) return false;
+        active.rollbackIndex = undefined;
+        this.selection = { kind: "sketch", id: sketch.id };
+        this.shell.setStatus(`AI edited ${sketch.name} · ${edit.notes.slice(0, 3).join(" · ")}`);
+        return true;
+      }
+      case "edit-feature": {
+        if (!active) return false;
+        const feature = this.findAiFeature(active, params);
+        if (!feature) return false;
+        const patch =
+          params.params && typeof params.params === "object" ? (params.params as Record<string, unknown>) : params;
+        const countKey = feature.type === "circularPattern" ? "circularCount" : "patternCount";
+        const axisKey = feature.type === "circularPattern" ? "circularAxis" : "patternAxis";
+        const alias: Record<string, string> = { count: countKey, spacing: "patternSpacing", axis: axisKey };
+        const allowed = new Set([
+          "depth",
+          "direction",
+          "symmetric",
+          "radius",
+          "distance",
+          "thickness",
+          "angle",
+          "patternCount",
+          "patternSpacing",
+          "patternAxis",
+          "circularAxis",
+          "circularCount",
+          "circularAngle",
+          "draftAngle",
+          "ribThickness",
+          "helixDiameter",
+          "helixPitch",
+          "helixTurns",
+          "holeDiameter",
+          "holeDepth",
+          "throughAll",
+          "kFactor",
+          "bendRadius",
+          "sheetThickness",
+          "flangeAngle",
+          "flangeLength",
+          "faceIndex",
+          "mirrorPlane",
+        ]);
+        let touched = 0;
+        for (const [key, value] of Object.entries(patch)) {
+          if (key === "feature" || key === "params") continue;
+          const target = alias[key] ?? key;
+          if (!allowed.has(target)) continue;
+          if (target === "direction") {
+            feature.params.direction = Number(value) < 0 ? -1 : 1;
+          } else if (typeof value === "number" || typeof value === "boolean" || typeof value === "string") {
+            (feature.params as Record<string, unknown>)[target] = value;
+          }
+          touched++;
+        }
+        if (!touched) return false;
+        feature.error = undefined;
+        active.rollbackIndex = undefined;
+        this.selection = { kind: "feature", id: feature.id };
+        return true;
+      }
+      case "delete-feature": {
+        if (!active) return false;
+        const feature = this.findAiFeature(active, params);
+        if (!feature) return false;
+        const index = active.features.indexOf(feature);
+        active.features.splice(index, 1);
+        if (active.rollbackIndex !== undefined && active.rollbackIndex > index) active.rollbackIndex -= 1;
+        this.selection = null;
+        return true;
+      }
+      case "suppress-feature": {
+        if (!active) return false;
+        const feature = this.findAiFeature(active, params);
+        if (!feature) return false;
+        feature.suppressed = params.suppressed !== false;
+        this.refreshTree();
+        return true;
+      }
+      case "rename-feature": {
+        if (!active) return false;
+        const feature = this.findAiFeature(active, params);
+        const name = text("name").trim();
+        if (!feature || !name) return false;
+        feature.name = name;
+        return true;
+      }
+      case "rollback": {
+        if (!active) return false;
+        if (!params.feature) {
+          active.rollbackIndex = undefined;
+          return true;
+        }
+        const feature = this.findAiFeature(active, params);
+        if (!feature) return false;
+        active.rollbackIndex = active.features.indexOf(feature) + 1;
+        return true;
+      }
+      // ------------------------------------------------------- part features
+      case "reference-axis": {
+        if (!active) return false;
+        active.referenceAxes ??= [];
+        let origin: Vec3 = Array.isArray(params.origin) ? (params.origin as Vec3) : [0, 0, 0];
+        let direction: Vec3 = Array.isArray(params.direction) ? (params.direction as Vec3) : [0, 1, 0];
+        if (params.faceIndex !== undefined) {
+          if (!this.meshForPart(active.id) && active.features.length) await this.rebuild();
+          const face = this.meshForPart(active.id)?.faces.find((f) => f.index === num("faceIndex", -1));
+          if (!face) return false;
+          direction = [...(face.axis ?? face.normal)];
+          origin = [...face.point];
+        }
+        const axis: ReferenceAxis = {
+          id: uid("raxis"),
+          name: text("name") || `Axis ${active.referenceAxes.length + 1}`,
+          origin,
+          direction,
+          visible: true,
+        };
+        active.referenceAxes.push(axis);
+        this.viewport.setReferenceGeometry(active.referencePlanes ?? [], active.referenceAxes);
+        return true;
+      }
+      case "draft": {
+        if (!active) return false;
+        if (!this.meshForPart(active.id) && active.features.length) await this.rebuild();
+        const mesh = this.meshForPart(active.id);
+        const face = mesh?.faces.find((f) => f.index === num("faceIndex", -1)) ?? mesh?.faces.find((f) => f.surface === "plane");
+        if (!face) return false;
+        active.features.push({
+          id: uid("feat"),
+          type: "draft",
+          name: nextFeatureName("draft", active.features),
+          params: { draftAngle: clamp(num("angle", 3), 0.1, 60), faceIndex: face.index, normal: face.normal },
+        });
+        active.rollbackIndex = undefined;
+        return true;
+      }
+      case "rib": {
+        if (!active) return false;
+        const sketch =
+          active.sketches.find((s) => s.name === text("sketch") || s.id === text("sketch")) ??
+          active.sketches.find((s) => !profileSummary(s).closed) ??
+          active.sketches[0];
+        if (!sketch) return false;
+        active.features.push({
+          id: uid("feat"),
+          type: "rib",
+          name: nextFeatureName("rib", active.features),
+          sketchId: sketch.id,
+          params: { ribThickness: Math.max(0.2, num("thickness", 3)), depth: Math.max(0.2, num("height", 10)), operation: "join" },
+        });
+        active.rollbackIndex = undefined;
+        return true;
+      }
+      case "helix": {
+        if (!active) return false;
+        const axis = text("axis", "y");
+        active.features.push({
+          id: uid("feat"),
+          type: "helix",
+          name: nextFeatureName("helix", active.features),
+          params: {
+            helixDiameter: Math.max(0.5, num("diameter", 20)),
+            helixPitch: Math.max(0.1, num("pitch", 5)),
+            helixTurns: Math.max(0.25, num("turns", 4)),
+            radius: Math.max(0.05, num("wireRadius", 1.2)),
+            normal: axis === "x" ? [1, 0, 0] : axis === "z" ? [0, 0, 1] : [0, 1, 0],
+            center: [0, 0, 0],
+            helixHand: text("hand", "right") === "left" ? "left" : "right",
+          },
+        });
+        active.rollbackIndex = undefined;
+        return true;
+      }
+      case "export-dxf":
+        this.exportFlatPatternDxf();
+        return true;
+      // ---------------------------------------------------------- assembly
+      case "insert-part": {
+        const part =
+          this.doc.parts.find((p) => p.id === text("part") || p.name === text("part")) ??
+          this.doc.parts.find((p) => p.id === active?.id) ??
+          this.doc.parts[0];
+        if (!part) return false;
+        const quantity = clamp(Math.round(num("qty", 1)), 1, 10);
+        const base: Vec3 = Array.isArray(params.position) ? (params.position as Vec3) : [this.doc.components.length * 18, 0, 0];
+        const rotation: Vec3 = Array.isArray(params.rotation) ? (params.rotation as Vec3) : [0, 0, 0];
+        for (let i = 0; i < quantity; i++) {
+          const component: Component = {
+            id: uid("comp"),
+            partId: part.id,
+            name: this.uniqueComponentName(part.name),
+            position: [base[0] + i * 18, base[1], base[2]],
+            rotation: [...rotation],
+            visible: true,
+            fixed: params.fixed !== false && this.doc.components.length === 0,
+          };
+          this.doc.components.push(component);
+          this.doc.activeComponentId = component.id;
+        }
+        if (this.doc.mode !== "assembly") {
+          this.doc.mode = "assembly";
+          this.shell.setMode("assembly");
+          this.shell.setCommandTab("assembly");
+          this.shell.setDocument(this.doc);
+          this.viewport.setComponentDragEnabled(true);
+        }
+        this.solveMatesAndRefresh();
+        this.doc.exploded = this.doc.exploded ?? 0;
+        return true;
+      }
+      case "insert-toolbox": {
+        const kind = text("kind", "bolt") === "nut" ? "nut" : text("kind", "bolt") === "washer" ? "washer" : "bolt";
+        const size = text("size", "M6");
+        const length = Math.max(4, num("length", 20));
+        const part = createFastenerPart({ kind, size, length }, this.doc.parts.length);
+        this.doc.parts.push(part);
+        this.doc.activePartId = part.id;
+        if (this.doc.mode === "assembly" && params.assembly !== false) {
+          const component: Component = {
+            id: uid("comp"),
+            partId: part.id,
+            name: this.uniqueComponentName(part.name),
+            position: [this.doc.components.length * 18, 0, 0],
+            rotation: [0, 0, 0],
+            visible: true,
+            fixed: false,
+          };
+          this.doc.components.push(component);
+          this.doc.activeComponentId = component.id;
+        }
+        return true;
+      }
+      case "move-component": {
+        const component = this.findAiComponent(params.component);
+        if (!component) return false;
+        if (Array.isArray(params.translate)) {
+          const [dx, dy, dz] = params.translate as Vec3;
+          component.position = [component.position[0] + dx, component.position[1] + dy, component.position[2] + dz];
+        }
+        if (Array.isArray(params.rotate)) {
+          const [rx, ry, rz] = params.rotate as Vec3;
+          component.rotation = [component.rotation[0] + rx, component.rotation[1] + ry, component.rotation[2] + rz];
+        }
+        this.doc.activeComponentId = component.id;
+        this.selection = { kind: "component", id: component.id };
+        this.solveMatesAndRefresh();
+        return true;
+      }
+      case "fix-component": {
+        const component = this.findAiComponent(params.component);
+        if (!component) return false;
+        component.fixed = params.fixed !== false;
+        this.refreshTree();
+        return true;
+      }
+      case "delete-mate": {
+        if (!this.doc.mates.length) return false;
+        const wanted = text("mate");
+        const index = num("index", -1);
+        const mate =
+          this.doc.mates.find((m) => m.id === wanted || m.name === wanted) ??
+          (index >= 0 ? this.doc.mates[index] : this.doc.mates[this.doc.mates.length - 1]);
+        if (!mate) return false;
+        this.doc.mates = this.doc.mates.filter((m) => m.id !== mate.id);
+        this.solveMatesAndRefresh();
+        return true;
+      }
+      case "interference-check": {
+        if (this.doc.components.length < 2) return false;
+        const results = this.interferenceResults();
+        const total = results.reduce((sum, r) => sum + r.volume, 0);
+        this.lastInterference = results;
+        if (!results.length) {
+          toast("Interference check: no overlap detected.", "success", 6000);
+        } else {
+          toast(`Interference: ${results.length} pair(s), ≈ ${fmt(total, 1)} mm³ overlap.`, "warn", 8000);
+        }
+        return true;
+      }
+      // ------------------------------------------ data, material, configs
+      case "variable": {
+        const mode = text("mode", "add");
+        const name = text("name", "L").trim();
+        if (!name) return false;
+        this.doc.variables ??= [];
+        if (mode === "delete") {
+          this.doc.variables = this.doc.variables.filter((v) => v.name !== name);
+        } else {
+          const existing = this.doc.variables.find((v) => v.name === name);
+          if (existing) existing.expression = text("expression", existing.expression);
+          else this.doc.variables.push(makeVariable(name, text("expression", "100")));
+        }
+        applyVariables(this.doc);
+        return true;
+      }
+      case "material": {
+        const id = text("id", "");
+        if (id && !MATERIALS.some((m) => m.id === id)) return false;
+        if (id) this.assignMaterial(id);
+        if (!active) return false;
+        const numeric = (key: string): number | undefined => {
+          const value = Number(params[key]);
+          return Number.isFinite(value) && value > 0 ? value : undefined;
+        };
+        const override = active.materialOverride ?? {};
+        const E = numeric("E");
+        const nu = numeric("nu");
+        const yieldStrength = numeric("yield");
+        const density = numeric("density");
+        const conductivity = numeric("conductivity");
+        if (E !== undefined) override.E = E;
+        if (nu !== undefined) override.nu = nu;
+        if (yieldStrength !== undefined) override.yield = yieldStrength;
+        if (density !== undefined) override.density = density;
+        if (conductivity !== undefined) override.conductivity = conductivity;
+        if (typeof params.name === "string" && params.name) override.name = params.name;
+        if (E !== undefined || nu !== undefined) override.G = (E ?? partMaterial(active).E) / (2 * (1 + (nu ?? partMaterial(active).nu)));
+        if (Object.keys(override).length) active.materialOverride = override;
+        return true;
+      }
+      case "configuration": {
+        if (!active) return false;
+        const mode = text("mode", "add");
+        const name = text("name", "").trim();
+        const configs = ensureConfigurations(active);
+        if (mode === "activate") {
+          const target = configs.find((c) => c.id === name || c.name === name);
+          if (!target) return false;
+          this.doc.variables ??= [];
+          const applied = applyConfiguration(active, this.doc, target.id);
+          applyVariables(this.doc);
+          return applied;
+        }
+        if (mode === "delete") {
+          const target = configs.find((c) => c.id === name || c.name === name);
+          if (!target) return false;
+          active.configurations = configs.filter((c) => c.id !== target.id);
+          if (active.activeConfigurationId === target.id) active.activeConfigurationId = active.configurations[0]?.id;
+          return true;
+        }
+        const copyFrom = text("copyFrom");
+        const source = copyFrom ? configs.find((c) => c.name === copyFrom || c.id === copyFrom) : undefined;
+        const config = addConfiguration(active, name || `Config ${configs.length + 1}`, source);
+        if (params.variables && typeof params.variables === "object") {
+          for (const [key, value] of Object.entries(params.variables as Record<string, unknown>)) config.variables[key] = String(value);
+        }
+        if (Array.isArray(params.suppress)) {
+          config.suppressed = (params.suppress as unknown[]).map((value) => {
+            const key = String(value);
+            return active.features.find((f) => f.name === key || f.id === key)?.id ?? key;
+          });
+        }
+        if (mode === "copy") return true;
+        this.doc.variables ??= [];
+        applyConfiguration(active, this.doc, config.id);
+        applyVariables(this.doc);
+        return true;
+      }
+      // ---------------------------------------------------------------- FEA
+      case "fea-study": {
+        const type = text("type", "static");
+        await this.setupFeaFromAi({ ...params, analysis: type });
+        const study = this.activeStudy();
+        if (study && params.name) study.name = String(params.name);
+        return !!study;
+      }
+      case "fea-bc": {
+        const study = this.activeStudy();
+        if (!study) return false;
+        const pick = await this.aiPickFace(study.partId, params, "min-x");
+        if (!pick) return false;
+        const kind = text("kind", "fixed");
+        const allowed: SupportKind[] = ["fixed", "displacement", "frictionless", "cylindrical", "bonded"];
+        const supportKind = (allowed.includes(kind as SupportKind) ? kind : "fixed") as SupportKind;
+        if (study.supports.some((support) => support.faceIndex === pick.face.index)) return true;
+        study.supports.push({
+          id: uid("sup"),
+          faceIndex: pick.face.index,
+          face: { faceIndex: pick.face.index, surface: pick.face.surface, point: pick.face.point, normal: pick.face.normal },
+          kind: supportKind,
+          dofs: supportKind === "displacement" ? { x: true, y: true, z: true } : undefined,
+        });
+        this.invalidateStudy(study);
+        this.refreshTree();
+        return true;
+      }
+      case "fea-load": {
+        const study = this.activeStudy();
+        if (!study) return false;
+        const type = text("type", "force");
+        const allowed = ["force", "pressure", "moment", "gravity", "temperature", "heatflux", "convection"];
+        if (!allowed.includes(type)) return false;
+        const pick = await this.aiPickFace(study.partId, params, "max-x");
+        if (!pick) return false;
+        const magnitude = num("magnitude", type === "pressure" ? 1 : type === "temperature" ? 100 : 500);
+        const direction: Vec3 =
+          Array.isArray(params.direction) && (params.direction as unknown[]).length === 3
+            ? (params.direction as Vec3)
+            : type === "force"
+              ? [-1, 0, 0]
+              : [0, 0, 0];
+        study.loads.push({
+          id: uid("load"),
+          type: type as AnalysisLoad["type"],
+          faceIndex: pick.face.index,
+          face: { faceIndex: pick.face.index, surface: pick.face.surface, point: pick.face.point, normal: pick.face.normal },
+          magnitude,
+          direction,
+          label: `${type} ${fmt(magnitude, 2)}`,
+          secondary: Number.isFinite(Number(params.secondary)) ? Number(params.secondary) : undefined,
+        });
+        this.invalidateStudy(study);
+        this.refreshTree();
+        return true;
+      }
+      case "fea-mesh": {
+        const study = this.activeStudy();
+        if (!study) return false;
+        const elementType = text("elementType", study.meshKind ?? "tet10");
+        if (["hex", "tet4", "tet10"].includes(elementType)) study.meshKind = elementType as FeaMeshKind;
+        if (num("meshSize", 0) > 0) study.meshSize = clamp(num("meshSize", study.meshSize), 0.2, 50);
+        if (Array.isArray(params.localSizing)) {
+          study.localSizing = (params.localSizing as { faceIndex?: unknown; size?: unknown }[])
+            .filter((zone) => Number.isFinite(Number(zone.faceIndex)) && Number(zone.size) > 0)
+            .map((zone) => ({ id: uid("sizing"), faceIndex: Math.round(Number(zone.faceIndex)), size: Number(zone.size) }));
+        }
+        this.invalidateStudy(study);
+        this.refreshTree();
+        return true;
+      }
+      case "fea-solve": {
+        const study = this.activeStudy();
+        if (!study) return false;
+        this.doc.mode = "analysis";
+        this.shell.setMode("analysis");
+        this.shell.setCommandTab("analysis");
+        await this.solveStudy();
+        return study.status === "solved";
+      }
+      case "fea-result": {
+        const study = this.activeStudy();
+        if (!study || study.status !== "solved") return false;
+        const modes = [
+          "deformation",
+          "directional-x",
+          "directional-y",
+          "directional-z",
+          "stress",
+          "max-principal",
+          "min-principal",
+          "shear",
+          "safety",
+          "temperature",
+          "mode",
+          "buckling",
+        ];
+        const requested = text("type", "stress");
+        const mode = (modes.includes(requested) ? requested : "stress") as ResultMode;
+        this.showResult(mode);
+        if (typeof params.undeformed === "boolean") this.resultView.setUndeformedWireframe(params.undeformed);
+        return true;
+      }
+      // ------------------------------------------------- view / export
+      case "select": {
+        if (!active) return false;
+        if (!this.meshForPart(active.id) && active.features.length) await this.rebuild();
+        const mesh = this.meshForPart(active.id);
+        if (!mesh) return false;
+        const faceIndices: number[] = [];
+        if (Array.isArray(params.faces)) faceIndices.push(...(params.faces as unknown[]).map((v) => Math.round(Number(v))).filter((v) => Number.isFinite(v)));
+        else if (params.at !== undefined || params.faceIndex !== undefined) {
+          const pick = await this.aiPickFace(active.id, params);
+          if (pick) faceIndices.push(pick.face.index);
+        }
+        this.selFaces = faceIndices
+          .map((index) => mesh.faces.find((face) => face.index === index))
+          .filter((face): face is FaceInfo => !!face)
+          .map((face) => ({ componentId: null, partId: active.id, faceIndex: face.index, face }));
+        if (Array.isArray(params.edges)) {
+          this.selEdges = (params.edges as unknown[])
+            .map((value) => Math.round(Number(value)))
+            .filter((index) => Number.isFinite(index))
+            .map((index) => mesh.edges.find((edge) => edge.index === index))
+            .filter((edge): edge is MeshData["edges"][number] => !!edge)
+            .map((edge) => ({ componentId: null, partId: active.id, edgeIndex: edge.index, edge }));
+        } else if (faceIndices.length === 0) {
+          this.selEdges = [];
+        }
+        this.selectedFace = this.selFaces[this.selFaces.length - 1] ?? null;
+        this.syncSelection();
+        return this.selFaces.length + this.selEdges.length > 0;
+      }
+      case "normal-to": {
+        if (!active) return false;
+        const pick = await this.aiPickFace(active.id, params);
+        if (!pick) return false;
+        this.viewport.normalTo(pick.face.point, pick.face.normal);
+        return true;
+      }
+      case "export": {
+        const format = text("format", "step");
+        if (format === "step" || format === "iges") {
+          await this.exportCad(format);
+          return true;
+        }
+        if (format === "stl" || format === "obj") {
+          this.exportMesh(format);
+          return true;
+        }
+        if (format === "dxf") {
+          this.exportFlatPatternDxf();
+          return true;
+        }
+        if (format === "pdf") {
+          return this.aiDrawingPdf(params);
+        }
+        return false;
+      }
+      case "undo":
+      case "redo":
+        // Never rewind inside an agent transaction: the turn is one undo entry.
+        if (this.aiTxBefore) return false;
+        if (command.action === "undo") this.undo();
+        else this.redo();
+        return true;
+      case "drawing":
+        return this.aiDrawingPdf(params);
       case "box":
         this.createBoxPart(num("length", 80), num("width", 40), num("height", 20));
         return true;
@@ -3119,26 +3820,6 @@ export class App {
         active.sheetMetal.flattened = params.enabled !== false;
         return true;
       }
-      case "configuration": {
-        if (!active) return false;
-        const configs = ensureConfigurations(active);
-        const copyFrom = text("copyFrom");
-        const source = copyFrom ? configs.find((c) => c.name === copyFrom || c.id === copyFrom) : undefined;
-        const config = addConfiguration(active, text("name", `Config ${configs.length + 1}`), source);
-        const variables = params.variables;
-        if (variables && typeof variables === "object") {
-          for (const [name, expression] of Object.entries(variables as Record<string, unknown>)) {
-            config.variables[name] = String(expression);
-          }
-        }
-        if (Array.isArray(params.suppress)) {
-          config.suppressed = (params.suppress as unknown[]).map(String);
-        }
-        this.doc.variables ??= [];
-        applyConfiguration(active, this.doc, config.id);
-        applyVariables(this.doc);
-        return true;
-      }
       case "push-pull": {
         if (!active) return false;
         if (!this.meshForPart(active.id) && active.features.length) await this.rebuild();
@@ -3153,18 +3834,6 @@ export class App {
       }
       case "mate":
         return this.createMateFromAi(params);
-      case "material": {
-        const id = text("id", "aisi1020");
-        if (!MATERIALS.some((m) => m.id === id)) return false;
-        this.assignMaterial(id);
-        return true;
-      }
-      case "variable": {
-        if (!this.doc.variables) this.doc.variables = [];
-        this.doc.variables.push(makeVariable(text("name", "L"), text("expression", "100")));
-        applyVariables(this.doc);
-        return true;
-      }
       case "variable-normal": {
         this.doc.variables = standardVariables((params.variables as [string, string][]) ?? []);
         applyVariables(this.doc);
@@ -3179,11 +3848,14 @@ export class App {
         return true;
       }
       case "section":
-        this.sectionState = { enabled: true, axis: (text("axis", "z") as "x" | "y" | "z"), offset: num("offset", 0), flipped: params.flipped === true };
+        this.sectionState = {
+          enabled: params.enabled !== false,
+          axis: (text("axis", "z") as "x" | "y" | "z"),
+          offset: num("offset", 0),
+          flipped: params.flipped === true,
+        };
+        this.viewport.setSectionState(this.sectionState);
         this.refreshScene();
-        return true;
-      case "drawing":
-        await this.makeDrawing();
         return true;
       case "fea":
         await this.setupFeaFromAi(params);
@@ -3194,6 +3866,143 @@ export class App {
       default:
         return false;
     }
+  }
+
+  // ------------------------------------------------------- AI agent helpers
+
+  /** Find the sketch a command names, or the sketch behind a named feature. */
+  private resolveAiSketch(part: Part, params: Record<string, unknown>): Sketch | undefined {
+    const wanted = String(params.sketch ?? "");
+    if (wanted) {
+      const direct = part.sketches.find((s) => s.id === wanted || s.name === wanted);
+      if (direct) return direct;
+    }
+    const featureName = String(params.feature ?? "");
+    if (featureName) {
+      const feature = part.features.find((f) => f.id === featureName || f.name === featureName);
+      const id = featureSketchId(part, feature);
+      return part.sketches.find((s) => s.id === id);
+    }
+    return undefined;
+  }
+
+  private findAiFeature(part: Part, params: Record<string, unknown>): Feature | undefined {
+    const wanted = String(params.feature ?? "");
+    if (!wanted) return undefined;
+    return part.features.find((f) => f.id === wanted || f.name === wanted);
+  }
+
+  private findAiComponent(wanted: unknown): Component | undefined {
+    const key = String(wanted ?? "");
+    if (key) {
+      const direct = this.doc.components.find((c) => c.id === key || c.name === key);
+      if (direct) return direct;
+    }
+    return this.doc.components.find((c) => c.id === this.doc.activeComponentId) ?? this.doc.components[0];
+  }
+
+  private uniqueComponentName(base: string): string {
+    let suffix = 1;
+    while (this.doc.components.some((c) => c.name === `${base}${suffix}`)) suffix++;
+    return `${base}${suffix}`;
+  }
+
+  /**
+   * Resolve a face from `faceIndex`, `faces[]`, `normal` or an `at` selector
+   * ("min-x", "max-y", "min-z", "cylindrical", …).
+   */
+  private async aiPickFace(
+    partId: string,
+    params: Record<string, unknown>,
+    fallbackAt?: string,
+  ): Promise<{ face: FaceInfo; part: Part } | undefined> {
+    const part = this.doc.parts.find((p) => p.id === partId);
+    if (!part) return undefined;
+    // A fresh batch may create the body first; rebuild so faces exist.
+    let mesh = this.meshForPart(partId);
+    if (!mesh && part.features.length) {
+      await this.rebuild();
+      mesh = this.meshForPart(partId);
+    }
+    if (!mesh || mesh.faces.length === 0) return undefined;
+    const explicit = Number(params.faceIndex);
+    if (Number.isFinite(explicit) && params.faceIndex !== undefined && params.faceIndex !== null) {
+      const face = mesh.faces.find((f) => f.index === explicit);
+      if (face) return { face, part };
+    }
+    if (Array.isArray(params.faces) && params.faces.length) {
+      const first = Math.round(Number(params.faces[0]));
+      const face = mesh.faces.find((f) => f.index === first);
+      if (face) return { face, part };
+    }
+    const at = String(params.at ?? fallbackAt ?? "");
+    if (at) {
+      if (at === "cylindrical" || at === "hole") {
+        const face = mesh.faces.find((f) => f.surface === "cylinder");
+        if (face) return { face, part };
+      }
+      const match = /^(min|max)-([xyz])$/.exec(at);
+      if (match) {
+        const axis = match[2] === "x" ? 0 : match[2] === "y" ? 1 : 2;
+        const planar = mesh.faces.filter((f) => f.surface === "plane" && Math.abs(f.normal[axis]) > 0.9);
+        if (planar.length) {
+          const sorted = [...planar].sort((a, b) => a.point[axis] - b.point[axis]);
+          return { face: match[1] === "min" ? sorted[0] : sorted[sorted.length - 1], part };
+        }
+      }
+    }
+    if (Array.isArray(params.normal) && (params.normal as unknown[]).length === 3) {
+      const [nx, ny, nz] = params.normal as Vec3;
+      const target = new THREE.Vector3(nx, ny, nz).normalize();
+      let best: FaceInfo | undefined;
+      let bestDot = -Infinity;
+      for (const face of mesh.faces.filter((f) => f.surface === "plane")) {
+        const dot = new THREE.Vector3(...face.normal).normalize().dot(target);
+        if (dot > bestDot) {
+          bestDot = dot;
+          best = face;
+        }
+      }
+      if (best) return { face: best, part };
+    }
+    const planar = mesh.faces.find((f) => f.surface === "plane") ?? mesh.faces[0];
+    return planar ? { face: planar, part } : undefined;
+  }
+
+  /** Build the technical drawing headlessly and download the PDF. */
+  private aiDrawingPdf(params: Record<string, unknown>): boolean {
+    const part = this.activePart();
+    const mesh = part ? this.meshForPart(part.id) : undefined;
+    if (!part || !mesh) return false;
+    const materialName = part.materialId ? partMaterial(part).name : "Material <not specified>";
+    const bom = this.doc.components.length
+      ? [...new Set(this.doc.components.map((component) => component.partId))].map((partId, index) => {
+          const componentPart = this.doc.parts.find((p) => p.id === partId);
+          return {
+            item: index + 1,
+            name: componentPart?.name ?? "Component",
+            qty: this.doc.components.filter((component) => component.partId === partId).length,
+            material: componentPart?.materialId ? partMaterial(componentPart).name : "—",
+          };
+        })
+      : [{ item: 1, name: part.name, qty: 1, material: materialName }];
+    const useBom = params.bom !== undefined ? params.bom === true : this.doc.components.length > 0;
+    const svg = buildDrawingSvg(
+      mesh,
+      { partName: part.name, material: materialName, scale: "1:1", units: "mm", document: this.doc.name },
+      {
+        hiddenLines: params.hiddenLines === true,
+        centerlines: params.centerlines !== false,
+        centerMarks: params.centerMarks !== false,
+        section: params.section === true,
+        bom: useBom ? bom : undefined,
+      },
+    );
+    void downloadDrawingPdf(svg, `${part.name}-drawing.pdf`).then(
+      () => toast("Drawing exported as PDF.", "success"),
+      (error) => toast(`PDF export failed: ${messageOf(error)}`, "error"),
+    );
+    return true;
   }
 
   private createBoxPart(length: number, width: number, height: number): Part | null {
@@ -8189,6 +8998,8 @@ export class App {
   private async runAction(action: string, kind?: string, id?: string): Promise<void> {
     void kind;
     void id;
+    // Keep the last actions for the agent's memory (UI and AI both land here).
+    this.recentActions.push(`Activity: ${action}`);
     switch (action) {
       case "new-document":
         await this.newDocument();

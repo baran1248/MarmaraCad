@@ -768,3 +768,73 @@ Live: https://baran1248.github.io/MarmaraCad/
       "overloaded" message after 2 POSTs, roles alternate with no failed turn, `Clear Chat` leaves one
       user turn.
 - `e2e-phase5`: `RESULT PASS 23/23` — OCCT leaked 0, 46 materials, 6 transferables.
+
+## Phase 8 - Autonomous CAD/FEA agent (1.8.0)
+
+### Session resilience
+- [x] `HTTP 503`/`429` and network failures now add a **Retry (Tekrar Dene)** button under the red
+      error card. It removes the card and re-sends the last prompt; the failed user turn was already
+      rolled back, so the history stays `[user, model]*` (verified: exactly one prompt, no error card).
+- [x] `Clear Chat` and the model picker both drop a dangling user turn; the 400/thinking fallback and
+      the 503 back-off from phase 7 are unchanged.
+
+### Agent loop
+- [x] Reply schema is `{"message","done":true|false,"commands":[...]}` (`done` defaults to true for
+      single-turn compatibility). `AiReply`/`AiObservation`/`AiContext` live in `src/ai/agent.ts`.
+- [x] **Otonom Ajan (Auto-run)** switch in the panel (persisted, off by default so the Ask/Apply flow
+      is unchanged) and a **Durdur** button while a turn is running (aborts the in-flight request and
+      skips further steps).
+- [x] Auto-run executes a real tool loop, max **6 steps**: apply the batch, rebuild, collect the new
+      viewport JPEG + topology + rich state + per-command errors and feed them back as the next user
+      turn until `done: true`. A step card shows `Step n/6 · k applied · volume/SF`; the last one is
+      marked Done.
+- [x] **One undo entry per turn**: `beginAiTransaction()` snapshots the document once, steps accumulate
+      without committing, and `endAiTransaction()` commits once. Solved FEA results touched by a
+      geometry edit inside the turn are flagged `stale` so the model re-solves instead of trusting them.
+- [x] `RecentActions` keeps the last 15 UI/AI actions and is sent as `recentActions` in every request.
+
+### Rich context (`src/ai/context.ts`)
+- [x] Sketches: id/name/plane + every point, every entity (line/circle/arc/spline, construction flag,
+      centre/radius/endpoints) and all constraints (type, entity, value, expression).
+- [x] Features: type, name, suppressed, owning sketch and live params (depth, direction, radius,
+      distance, thickness, pattern/circular counts, draft, rib, helix, hole, sheet metal, faceIndex).
+- [x] Assembly: components with part, position, rotation, `fixed`, visibility, plus every mate.
+- [x] Variables, configurations (active + per-config variables/suppression), effective material
+      (E, nu, yield, density, conductivity) and the FEA study: type, mesh, supports, loads, local sizing
+      and `maxStress/maxDisplacement/safetyFactor/reaction/f1/buckling` when solved and not stale.
+
+### Command API (`src/ui/Assistant.ts`, `src/main.ts`, `src/ai/sketchEdit.ts`)
+- [x] **Sketch editing**: `create-sketch` (base/reference plane or face, inline entities and
+      constraints) and `edit-sketch` with `movePoints`, `updateCircles` (nearest-target matching, so
+      "move the four corner holes to ±50, ±30" is four `{x,y}` entries), `addEntities`,
+      `addConstraints`, `deleteEntities`, `setDimensions`, `forConstruction`, `offset`, `trim`,
+      `sketchFillet`, `sketchChamfer`, `sketchPattern`. The engine is pure and unit-tested.
+- [x] **Feature editing**: `edit-feature` (depth, direction, radius, distance, thickness, count,
+      spacing, angle, mirror plane, draft, rib, helix, hole, sheet metal, faceIndex), `delete-feature`,
+      `suppress-feature`, `rename-feature`, `rollback`.
+- [x] **3D/sheet metal**: `reference-axis`, `draft`, `rib`, `helix`, `export-dxf` on top of every
+      existing modelling command.
+- [x] **Assembly**: `insert-part`, `insert-toolbox` (bolt/nut/washer M4-M12), `move-component`,
+      `fix-component`, `mate`, `delete-mate`, `interference-check` (headless sampled overlap, also
+      reported in the observation), `exploded-view`.
+- [x] **Material/variables/configurations**: `material` with a library id or an E/nu/yield/density/k
+      override; `variable` add/update/delete; `configuration` add/activate/copy/delete.
+- [x] **FEA**: `fea-study` (static/modal/buckling/thermal), `fea-bc` (fixed/displacement/frictionless/
+      cylindrical/bonded with `faceIndex` or `at:"min-x"..."max-z"`), `fea-load` (force/pressure/moment/
+      gravity/temperature/heatflux/convection), `fea-mesh` (hex/tet4/tet10, size, local sizing),
+      `fea-solve` (runs the real solver; the observation carries stress/deflection/SF/reaction/modal Hz)
+      and `fea-result`.
+- [x] **View/export**: `select`, `view`, `normal-to`, `section`, `measure`, `drawing`
+      (hidden lines/centerlines/section/BOM, headless PDF), `export` (step/iges/stl/obj/pdf/dxf),
+      `undo`, `redo` (blocked inside an Auto-run turn so the turn stays one undo entry).
+
+### Phase 8 verification (local dev server, headless Chrome, WebGPU)
+- `npx tsc --noEmit` clean.
+- `npm test`: 14 files / 87 tests (adds `tests/sketchEdit.test.ts` 12 and `tests/agent.test.ts` 13).
+- `npm run build`: 1,601 modules, 12.3 s.
+- `tests/e2e-ai.mjs`: `RESULT PASS`, 31 checks. New: the 503 Retry card (2 POSTs, one prompt, card
+  cleared), `edit-sketch` moving the four Ø9 holes to ±50/±30 in the rebuilt plate, and the two-step
+  autonomous turn (5 commands including a real `fea-solve`, observation with `safetyFactor` + a fresh
+  JPEG, corrective `edit-feature`, `done:true`) undone by a single Ctrl+Z.
+- `npm run test:ui`: PASS, zero unhydrated icons / console errors.
+- Full `npm run test:e2e`: 33/33 suites exit 0.

@@ -73,15 +73,21 @@ visualisation — executes on the user's own CPU/GPU.
   centerlines/center marks, hatched A-A section, assembly BOM) and PDF export.
 - Toolbox fasteners (M4–M12 hex bolts, nuts, washers), equations/variables, rollback bar,
   TR/EN interface, document templates (`Cantilever Beam`, `L-Bracket`, `Box + Lid Assembly`).
-- Gemini CAD assistant: the API key is stored only in this browser; each request can attach the current
-  viewport JPEG plus a compact B-Rep topology JSON (bbox, faces, edges, hole axes, outer corners), so
-  Turkish or English requests become a validated command list applied inside the normal undo/redo
-  history. Fillet/chamfer edges can be named semantically (`"all"`, `"selected"`, explicit indices, or
-  a selector with `preset` / `axis` / `outerOnly` / `straightOnly` / length bounds), and the assistant
-  also covers reference planes, sweeps, lofts, circular patterns, holes, exploded views, modal, thermal
-  and buckling studies. Failed calls keep the chat history clean, show Google's real `error.message`,
-  retry once on HTTP 503 (1.5 s back-off) and drop `thinkingConfig` once on a thinking-related HTTP 400;
-  **Clear Chat** resets the conversation.
+- Gemini CAD **agent**: the API key is stored only in this browser; each request attaches the current
+  viewport JPEG plus a compact B-Rep topology JSON and a rich state block (sketches with every point,
+  entity and constraint, feature parameters, assembly placement and mates, variables/configurations,
+  material and the live FEA study with solved results). With **Auto-run** the assistant becomes a real
+  tool loop: it applies a command batch, rebuilds, looks at the new frame and results, and corrects
+  itself for up to 6 steps until `done: true`; the whole turn is **one Ctrl+Z**. It can create and edit
+  sketches (`create-sketch`, `edit-sketch` with `movePoints`/`updateCircles`/`addEntities`/dimensions/
+  fillet/chamfer/offset/pattern), edit, suppress, rename or delete features, drive 3D and sheet-metal
+  features, build assemblies (`insert-part`, `insert-toolbox`, `move-component`, mates, interference),
+  manage materials/variables/configurations, run the full FEA pipeline (`fea-study`, `fea-bc`,
+  `fea-load`, `fea-mesh`, `fea-solve`, `fea-result`) and export drawings/CAD. Fillet/chamfer edges can be
+  named semantically (`"all"`, `"selected"`, explicit indices, or `preset`/`axis`/`outerOnly`/
+  `straightOnly`/length bounds). A failed call keeps the history clean, shows Google's real
+  `error.message`, retries once on HTTP 503 and adds a one-click **Retry** for 429/503/network errors;
+  **Clear Chat** resets the conversation and a **Durdur/Stop** button halts a running loop.
 - Multi-part assemblies with Coincident, Concentric, Distance and Angle mates plus an exploded view
   with an explode/collapse slider.
 - STEP (AP214), IGES, STL and OBJ import/export; `.mcad.json` projects; IndexedDB autosave.
@@ -131,6 +137,8 @@ The phase-4 suites add e2e-phase4.mjs: the horizontal-trackpad orbit regression 
 The phase-6 assistant suite verifies the multimodal request (viewport JPEG `inlineData` + topology JSON with the hole axis and four outer corners), the `Send viewport view` toggle, hydrogen resolution to `gemini-4-hydrogen` with Gemini-4 models in the Recommended group, per-generation thinking config (`thinkingLevel` vs `thinkingBudget`), and a targeted fillet that selects only the four outer corners with the analytic 1,545.13 mm³ volume loss.
 
 The phase-7 suites add `e2e-featuretree.mjs` (consumed sketches nest under `Boss-Extrude1 ▸ Sketch1`, the four inline quick actions, one-click Edit Sketch, suppress/unsuppress and the Turkish FeatureManager labels) and extend `e2e-ai.mjs` with a thinkingConfig HTTP 400 retry, a 503 back-off retry that keeps the history clean, and `Clear Chat`.
+
+The phase-8 suite turns the assistant into an autonomous agent: `e2e-ai.mjs` now also covers the Retry card (503 → one click → clean single-prompt retry), `edit-sketch` moving the four mounting-plate holes to ±50/±30 in the rebuilt body, and a two-step Auto-run turn (geometry + a real `fea-solve`, the solved `safetyFactor` and a fresh JPEG fed back, a corrective `edit-feature`, `done:true`) that a single Ctrl+Z undoes. `tests/sketchEdit.test.ts` and `tests/agent.test.ts` unit-test the sketch engine, the reply protocol, retry classification, the recent-action memory and the rich context.
 
 The phase-5 suite (`e2e-phase5.mjs`, 23 checks) proves the memory discipline and the new UI: 20
 consecutive rebuilds with `created 2002 / deleted 2002 / leaked 0 / untracked 0` and a stable

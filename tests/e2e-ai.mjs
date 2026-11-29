@@ -20,6 +20,7 @@ try {
   await page.evaluate(() => {
     const w = window;
     w.__aiCalls = [];
+    w.__aiReplies = [];
     w.__aiReply = {
       message: "Created the plate and assigned 6061-T6.",
       commands: [
@@ -48,8 +49,10 @@ try {
           }),
         );
       }
+      const queued = Array.isArray(w.__aiReplies) && w.__aiReplies.length ? w.__aiReplies.shift() : w.__aiReply;
+      const text = typeof queued === "string" ? queued : JSON.stringify(queued);
       return Promise.resolve(
-        new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(w.__aiReply) }] } }] }), {
+        new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }] }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         }),
@@ -311,7 +314,7 @@ try {
     const parts = last?.body?.contents?.at(-1)?.parts ?? [];
     const system = last?.body?.systemInstruction?.parts?.[0]?.text ?? "";
     const marker = "CURRENT TOPOLOGY (JSON):";
-    const at = system.indexOf(marker);
+    const at = system.lastIndexOf(marker);
     let topology = null;
     if (at >= 0) {
       try {
@@ -717,9 +720,234 @@ try {
     { clearedChat, roles: afterClear.roles },
   );
 
+  // --- Retry button: two 503s, then a one-click retry that clears the card.
+  await page.uncheck("#ai-auto-run").catch(() => undefined);
+  await page.evaluate(() => {
+    window.__aiFail = { status: 503, message: "The model is overloaded. Please try again later.", remaining: 2 };
+    window.__aiReply = { message: "Retry succeeded.", done: true, commands: [] };
+  });
+  await page.fill("#ai-prompt", "RETRY-BUTTON-PROMPT");
+  await page.click("#ai-send");
+  await page.waitForFunction(() => !!document.querySelector(".ai-retry"), null, { timeout: 60000 });
+  const retryCard = await page.evaluate(() => ({
+    label: document.querySelector(".ai-retry")?.textContent ?? "",
+    title: document.querySelector(".ai-retry")?.getAttribute("title") ?? "",
+    cardText: document.querySelector(".ai-retry")?.closest(".ai-msg.error")?.innerText ?? "",
+    retryButtons: document.querySelectorAll(".ai-retry").length,
+  }));
+  await page.click(".ai-retry");
+  await page.waitForFunction(() => document.querySelectorAll(".ai-retry").length === 0, null, { timeout: 30000 });
+  await page.waitForTimeout(400);
+  const retried = await page.evaluate(() => {
+    const posts = window.__aiCalls.filter((c) => c.method === "POST");
+    const last = posts.at(-1);
+    const userTurns = (last?.body?.contents ?? []).filter((c) => c.role === "user").map((c) => c.parts?.[0]?.text ?? "");
+    return {
+      retryButtons: document.querySelectorAll(".ai-retry").length,
+      errorCards: document.querySelectorAll(".ai-msg.error").length,
+      promptCount: userTurns.filter((t) => t.includes("RETRY-BUTTON-PROMPT")).length,
+      lastText: last?.body?.contents?.at(-1)?.parts?.[0]?.text ?? "",
+      replies: [...document.querySelectorAll(".ai-msg.bot")].map((el) => el.textContent ?? ""),
+    };
+  });
+  record(
+    "A 503 error card offers Retry, which re-sends the same prompt with a clean history and clears the card",
+    /overloaded/.test(retryCard.cardText) &&
+      /Retry/.test(retryCard.label) &&
+      retryCard.title === "Tekrar Dene" &&
+      retryCard.retryButtons === 1 &&
+      retried.retryButtons === 0 &&
+      retried.errorCards === 0 &&
+      retried.promptCount === 1 &&
+      /RETRY-BUTTON-PROMPT/.test(retried.lastText) &&
+      retried.replies.some((text) => /Retry succeeded/.test(text)),
+    { retryCard, retried: { ...retried, replies: retried.replies.slice(-2) } },
+  );
+
+  // --- edit-sketch: move the four mounting-plate holes to ±50, ±30.
+  await newDocument(page);
+  await page.evaluate(() => {
+    window.__aiFail = null;
+  });
+  await page.click('[data-tree-action="sample"]');
+  await page.waitForFunction(
+    () => {
+      const api = window.__marmaracad;
+      const part = api.doc().parts[0];
+      const mesh = part && api.meshes().get(part.id);
+      return !!mesh && Math.abs(mesh.volume - 98507) < 2;
+    },
+    null,
+    { timeout: 240000 },
+  );
+  await page.waitForTimeout(300);
+  const beforeHoles = await page.evaluate(() => {
+    const summary = window.__marmaracad.topology();
+    const coords = new Set(
+      summary.edges
+        .filter((e) => e.kind === "circle" && e.onHole && Math.abs(e.radius - 4.5) < 0.01)
+        .map((e) => `${Math.round(e.center[0])},${Math.round(e.center[2])}`),
+    );
+    return [...coords].sort();
+  });
+  await page.check("#ai-auto-run");
+  await page.evaluate(() => {
+    window.__aiReplies = [
+      {
+        message: "Dört köşe deliğini kenarlardan 10 mm içeri taşıdım.",
+        done: true,
+        commands: [
+          {
+            action: "edit-sketch",
+            params: {
+              feature: "Boss-Extrude1",
+              updateCircles: [
+                { x: -50, y: -30 },
+                { x: 50, y: -30 },
+                { x: 50, y: 30 },
+                { x: -50, y: 30 },
+              ],
+            },
+          },
+        ],
+      },
+    ];
+  });
+  const holePrompts = await page.locator(".ai-msg.user").count();
+  const applyBefore = await page.locator(".ai-apply").count();
+  const holeSteps = await page.locator(".ai-step").count();
+  await page.fill("#ai-prompt", "Delikleri kenarlardan 10 mm içeri taşı");
+  await page.click("#ai-send");
+  await page.waitForFunction((n) => document.querySelectorAll(".ai-msg.user").length > n, holePrompts, { timeout: 30000 });
+  await page.waitForFunction((n) => document.querySelectorAll(".ai-step").length >= n + 1, holeSteps, { timeout: 120000 });
+  await page.waitForTimeout(500);
+  const holes = await page.evaluate(() => {
+    const api = window.__marmaracad;
+    const summary = api.topology();
+    const part = api.doc().parts[0];
+    const coords = new Set(
+      summary.edges
+        .filter((e) => e.kind === "circle" && e.onHole && Math.abs(e.radius - 4.5) < 0.01)
+        .map((e) => `${Math.round(e.center[0])},${Math.round(e.center[2])}`),
+    );
+    return {
+      circles: [...coords].sort(),
+      volume: api.meshes().get(part.id)?.volume,
+      step: [...document.querySelectorAll(".ai-step-final")].at(-1)?.innerText?.split("\n")[0] ?? "",
+      sketchPoints: part.sketches[0].points.map((p) => [Math.round(p.x), Math.round(p.y)]).sort((a, b) => a[0] - b[0] || a[1] - b[1]),
+    };
+  });
+  const holeApplyDelta = (await page.locator(".ai-apply").count()) - applyBefore;
+  const holeKey = (list) => list.map((v) => (Array.isArray(v) ? `${v[0]},${v[1]}` : String(v))).sort().join("|");
+  record(
+    "edit-sketch moves the four bolt holes to ±50 / ±30 in the rebuilt body",
+    holeKey(beforeHoles) === holeKey([[-48, -30], [-48, 30], [48, -30], [48, 30]]) &&
+      holeKey(holes.circles) === holeKey([[-50, -30], [-50, 30], [50, -30], [50, 30]]) &&
+      Math.abs((holes.volume ?? 0) - 98507) < 2 &&
+      /done/i.test(holes.step) &&
+      holeApplyDelta === 0,
+    { beforeHoles, ...holes, holeApplyDelta },
+  );
+
+  // --- Two-step autonomous agent: geometry + real FEA, then a corrective edit
+  // from the observation, closed with done:true and undone by one Ctrl+Z.
+  await newDocument(page);
+  const partsBeforeAgent = await page.evaluate(() => window.__marmaracad.doc().parts.length);
+  const postCount = await page.evaluate(() => window.__aiCalls.filter((c) => c.method === "POST").length);
+  await page.evaluate(() => {
+    window.__aiReplies = [
+      {
+        message: "Plakayı oluşturup statik analizi çözüyorum.",
+        done: false,
+        commands: [
+          { action: "box", params: { length: 60, width: 20, height: 8 } },
+          { action: "fea-study", params: { type: "static", meshSize: 8 } },
+          { action: "fea-bc", params: { kind: "fixed", at: "min-x" } },
+          { action: "fea-load", params: { type: "force", at: "max-x", magnitude: 500, direction: [-1, 0, 0] } },
+          { action: "fea-solve", params: {} },
+        ],
+      },
+      {
+        message: "Sonuçları gördüm: kalınlığı 12 mm'ye çıkarıyorum. Hedef tamam.",
+        done: true,
+        commands: [{ action: "edit-feature", params: { feature: "Boss-Extrude1", params: { depth: 12 } } }],
+      },
+    ];
+  });
+  const agentPrompts = await page.locator(".ai-msg.user").count();
+  const stepsBefore = await page.locator(".ai-step").count();
+  await page.fill("#ai-prompt", "Plakayı çöz, güvenlik katsayısına göre kalınlaştır");
+  await page.click("#ai-send");
+  await page.waitForFunction(
+    (n) => document.querySelectorAll(".ai-step").length >= n + 2,
+    stepsBefore,
+    { timeout: 300000 },
+  );
+  await page.waitForTimeout(500);
+  const agent = await page.evaluate(
+    (before) => {
+      const api = window.__marmaracad;
+      const doc = api.doc();
+      const part = doc.parts.at(-1);
+      const mesh = part ? api.meshes().get(part.id) : undefined;
+      const posts = window.__aiCalls.filter((c) => c.method === "POST");
+      const secondBody = posts[before.posts + 1]?.body ?? {};
+      const secondText = JSON.stringify(secondBody);
+      const contents = secondBody.contents ?? [];
+      const steps = [...document.querySelectorAll(".ai-step")].slice(before.steps);
+      return {
+        posts: posts.length - before.posts,
+        parts: doc.parts.length,
+        volume: mesh?.volume,
+        depth: part?.features.find((f) => f.type === "extrude")?.params?.depth,
+        steps: steps.map((el) => el.dataset.step),
+        stepHeads: steps.map((el) => el.querySelector(".ai-step-head")?.textContent ?? ""),
+        step2HasFea: /safetyFactor/.test(secondText) && /maxStress/.test(secondText),
+        step2HasObservation: /AGENT OBSERVATION/.test(secondText),
+        step2HasImage: (contents.at(-1)?.parts ?? []).some((p) => p.inlineData),
+        roles: contents.map((c) => c.role),
+        study: doc.analyses.map((s) => ({ status: s.status, supports: s.supports.length, loads: s.loads.length, stale: !!s.stale })),
+      };
+    },
+    { posts: postCount, steps: stepsBefore },
+  );
+  record(
+    "The two-step agent sees the solved FEA result and the new JPEG, then finishes with done:true",
+    agent.posts === 2 &&
+      agent.parts === partsBeforeAgent + 1 &&
+      Math.abs((agent.volume ?? 0) - 14400) < 1 &&
+      agent.depth === 12 &&
+      JSON.stringify(agent.steps) === JSON.stringify(["1", "2"]) &&
+      agent.step2HasFea &&
+      agent.step2HasObservation &&
+      agent.step2HasImage &&
+      JSON.stringify(agent.roles.slice(-3)) === JSON.stringify(["user", "model", "user"]) &&
+      agent.study.some((s) => s.supports === 1 && s.loads === 1),
+    agent,
+  );
+
+  // One undo entry for the whole turn.
+  await page.mouse.click(420, 420);
+  await page.keyboard.press("Control+z");
+  await page.waitForFunction((n) => window.__marmaracad.doc().parts.length === n, partsBeforeAgent, { timeout: 60000 });
+  await page.waitForTimeout(400);
+  const agentUndone = await page.evaluate(() => {
+    const doc = window.__marmaracad.doc();
+    return { parts: doc.parts.length, analyses: doc.analyses.length, features: doc.parts[0].features.length };
+  });
+  record(
+    "A single Ctrl+Z undoes the entire multi-step agent turn",
+    agentUndone.parts === partsBeforeAgent && agentUndone.analyses === 0 && agentUndone.features === 0,
+    agentUndone,
+  );
+  await page.uncheck("#ai-auto-run").catch(() => undefined);
+  await page.evaluate(() => {
+    window.__aiReplies = [];
+    window.__aiReply = { message: "Ok.", done: true, commands: [] };
+  });
+
   // Clearing the key removes it from localStorage and the cookie.
-  await page.click("#ai-key-clear");
-  await page.waitForTimeout(200);
+  await page.click("#ai-key-clear");  await page.waitForTimeout(200);
   const cleared = await page.evaluate(() => ({
     stored: localStorage.getItem("marmaracad.gemini.apiKey"),
     cookie: document.cookie,
