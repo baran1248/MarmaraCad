@@ -838,3 +838,13 @@ Live: https://baran1248.github.io/MarmaraCad/
   JPEG, corrective `edit-feature`, `done:true`) undone by a single Ctrl+Z.
 - `npm run test:ui`: PASS, zero unhydrated icons / console errors.
 - Full `npm run test:e2e`: 33/33 suites exit 0.
+
+### Live verification on https://baran1248.github.io/MarmaraCad/ (commit `44ffb62`, deploy run
+`46216878145` build + deploy success)
+- Title-bar badge reads `1.8`; the assistant header exposes `Clear Chat`, the hidden `Durdur` slot and
+  the `Otonom Ajan (Auto-run)` switch; the vision toggle is present; zero console errors.
+- `e2e-live`: boot 6,716 ms (kernel 3,584 ms), WebGPU, kernel 65,864,037 B, `ERRORS none`, `RESULT PASS`.
+- `e2e-ai`: `RESULT PASS` 31/31 — Retry card, `edit-sketch` moving the four Ø9 holes to ±50/±30,
+  two-step Auto-run turn with a real `fea-solve` observation and a single-Ctrl+Z undo.
+- `e2e-featuretree`: `RESULT PASS` 7/7 — nested sketches, inline actions, Turkish labels.
+- `e2e-phase5`: `RESULT PASS 23/23` — OCCT leaked 0, 46 materials, 6 transferables.
